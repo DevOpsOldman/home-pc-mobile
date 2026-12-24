@@ -1,6 +1,16 @@
 package com.homepc.manage
 
+import android.content.ActivityNotFoundException
+import android.content.ContentResolver
+import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
+import kotlinx.coroutines.ensureActive
+import java.io.IOException
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -127,7 +137,11 @@ class MainActivity : ComponentActivity() {
 private fun HomeApp(model: HomeViewModel) {
     val state by model.state.collectAsState()
     var tab by remember { mutableStateOf(Tab.Use) }
-    var page by remember { mutableStateOf<Page>(Page.Root) }
+    val pageSaver = Saver<Page, String>(
+        save = { (it as? Page.Files)?.key },
+        restore = { Page.Files(it) },
+    )
+    var page by rememberSaveable(stateSaver = pageSaver) { mutableStateOf<Page>(Page.Root) }
 
     Column(
         Modifier
@@ -577,12 +591,30 @@ private fun SharePage(
     }
 }
 
+private fun ContentResolver.document(uri: Uri): UploadSource {
+    require(uri.scheme == ContentResolver.SCHEME_CONTENT) { "请选择系统文档。" }
+    val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+    var name = ""
+    var size: Long? = null
+    query(uri, columns, null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst()) {
+            val n = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            val s = cursor.getColumnIndex(OpenableColumns.SIZE)
+            if (n >= 0) name = cursor.getString(n).orEmpty().takeIf(::validUploadName).orEmpty()
+            if (s >= 0 && !cursor.isNull(s)) size = cursor.getLong(s).takeIf { it >= 0 }
+        }
+    }
+    return UploadSource(name, size) {
+        openInputStream(uri) ?: throw IOException("无法打开文件，请重新选择。")
+    }
+}
+
 @Composable
 private fun FilesPage(share: ShareLink, onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val client = remember { NasClient(context.filesDir) }
-    var relativeDir by remember { mutableStateOf("") }
+    var relativeDir by rememberSaveable(share.key) { mutableStateOf("") }
     var entries by remember { mutableStateOf<List<NasEntry>>(emptyList()) }
     var banner by remember { mutableStateOf("正在读取") }
     var busy by remember { mutableStateOf(false) }
@@ -590,11 +622,14 @@ private fun FilesPage(share: ShareLink, onBack: () -> Unit) {
     var uploadName by remember { mutableStateOf("") }
     var uploadBody by remember { mutableStateOf("") }
     var uploadError by remember { mutableStateOf("") }
+    var selected by remember { mutableStateOf<UploadSource?>(null) }
+    var pending by remember { mutableStateOf<UploadSource?>(null) }
+    var reading by remember { mutableStateOf(false) }
     var bannerDanger by remember { mutableStateOf(false) }
 
-    fun reload() {
+    fun reload(success: String = "") {
         busy = true
-        banner = "正在读取"
+        banner = success.ifEmpty { "正在读取" }
         bannerDanger = false
         scope.launch {
             val result = withContext(Dispatchers.IO) {
@@ -603,16 +638,69 @@ private fun FilesPage(share: ShareLink, onBack: () -> Unit) {
             busy = false
             result.onSuccess {
                 entries = it
-                banner = if (relativeDir.isBlank()) "共 ${it.size} 项" else "$relativeDir · ${it.size} 项"
+                banner = success.ifEmpty {
+                    if (relativeDir.isBlank()) "共 ${it.size} 项" else "$relativeDir · ${it.size} 项"
+                }
                 bannerDanger = false
             }.onFailure {
-                banner = "${it.javaClass.simpleName}: ${it.message ?: "没有读到目录"}"
+                banner = if (success.isNotEmpty()) "$success，但刷新目录失败。" else
+                    "${it.javaClass.simpleName}: ${it.message ?: "没有读到目录"}"
                 bannerDanger = true
             }
         }
     }
 
     LaunchedEffect(share.key, relativeDir) { reload() }
+
+    fun send(source: UploadSource, overwrite: Boolean = false) {
+        val dir = relativeDir
+        busy = true
+        banner = "正在上传 ${source.name}"
+        bannerDanger = false
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { client.upload(share, dir, source, overwrite) { ensureActive() } }
+            }
+            busy = false
+            result.onSuccess {
+                when (it) {
+                    UploadResult.ConfirmOverwrite -> {
+                        pending = source
+                        banner = "等待确认覆盖"
+                    }
+                    is UploadResult.Uploaded -> reload("已上传 ${source.name}，${it.bytes} 字节")
+                }
+            }.onFailure {
+                bannerDanger = true
+                banner = when (it) {
+                    is SecurityException, is IOException -> "读取或传输失败，请检查文件授权和网络后重试。"
+                    is IllegalStateException -> it.message ?: "上传失败"
+                    else -> "上传失败，请检查网络和目录写入权限。"
+                }
+            }
+        }
+    }
+
+    // OpenDocument grants temporary read access. Never persist the URI or derive a filesystem path.
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            reading = true
+            val resolver = context.contentResolver
+            scope.launch {
+                val result = withContext(Dispatchers.IO) { runCatching { resolver.document(uri) } }
+                reading = false
+                result.onSuccess {
+                    selected = it
+                    uploadName = it.name
+                    uploadError = ""
+                    showUpload = true
+                }.onFailure {
+                    banner = "无法读取文件信息，请检查文件权限后重新选择。"
+                    bannerDanger = true
+                }
+            }
+        }
+    }
 
     Column(
         Modifier
@@ -633,6 +721,7 @@ private fun FilesPage(share: ShareLink, onBack: () -> Unit) {
             )
             if (relativeDir.isNotBlank()) {
                 TextButton(
+                    enabled = !busy && !reading,
                     onClick = {
                         relativeDir = relativeDir.substringBeforeLast('/', missingDelimiterValue = "")
                     },
@@ -641,16 +730,32 @@ private fun FilesPage(share: ShareLink, onBack: () -> Unit) {
             }
             TextButton(
                 onClick = {
+                    selected = null
                     uploadName = ""
                     uploadBody = ""
                     uploadError = ""
                     showUpload = true
                 },
-                enabled = !busy && share.sftpReady,
+                enabled = !busy && !reading && share.sftpReady,
                 modifier = Modifier.testTag("open-upload"),
-            ) { Text("上传") }
+            ) { Text("新建文本") }
+            TextButton(
+                onClick = {
+                    try {
+                        picker.launch(arrayOf("*/*"))
+                    } catch (_: ActivityNotFoundException) {
+                        banner = "未找到系统文件选择器，请启用系统文件管理器。"
+                        bannerDanger = true
+                    } catch (_: SecurityException) {
+                        banner = "系统不允许打开文件选择器。"
+                        bannerDanger = true
+                    }
+                },
+                enabled = !busy && !reading && share.sftpReady,
+                modifier = Modifier.testTag("pick-document"),
+            ) { Text("上传文件") }
         }
-        Banner(banner, danger = bannerDanger)
+        Banner(if (reading) "正在读取文件信息" else banner, danger = !reading && bannerDanger)
         if (!share.sftpReady) {
             Text("这个共享盘还没配 SFTP，先到配置页补上。", color = Muted, fontSize = 14.sp)
         }
@@ -662,7 +767,7 @@ private fun FilesPage(share: ShareLink, onBack: () -> Unit) {
                     .background(Color.White, RoundedCornerShape(10.dp))
                     .then(
                         if (entry.directory) {
-                            Modifier.clickable {
+                            Modifier.clickable(enabled = !busy && !reading) {
                                 relativeDir = listOf(relativeDir, entry.name)
                                     .filter { it.isNotBlank() }
                                     .joinToString("/")
@@ -719,7 +824,7 @@ private fun FilesPage(share: ShareLink, onBack: () -> Unit) {
                                 }
                             }
                         },
-                        enabled = !busy,
+                        enabled = !busy && !reading,
                         modifier = Modifier.testTag("download-${entry.name}"),
                     ) { Text("下载") }
                 }
@@ -728,11 +833,11 @@ private fun FilesPage(share: ShareLink, onBack: () -> Unit) {
     }
     if (showUpload) {
         AlertDialog(
-            onDismissRequest = { if (!busy) showUpload = false },
-            title = { Text("新建文本并上传") },
+            onDismissRequest = { showUpload = false; selected = null },
+            title = { Text(if (selected == null) "新建文本并上传" else "上传手机文件") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("目前先支持上传一小段文本。从相册选文件下一步再加。", color = Muted, fontSize = 12.sp)
+                    Text("上传到 ${share.title}/$relativeDir", color = Muted, fontSize = 12.sp)
                     if (uploadError.isNotBlank()) {
                         Text(uploadError, color = Red, fontSize = 13.sp, modifier = Modifier.testTag("upload-error"))
                     }
@@ -743,7 +848,7 @@ private fun FilesPage(share: ShareLink, onBack: () -> Unit) {
                         label = { Text("文件名") },
                         singleLine = true,
                     )
-                    OutlinedTextField(
+                    if (selected == null) OutlinedTextField(
                         value = uploadBody,
                         onValueChange = { uploadBody = it },
                         modifier = Modifier.fillMaxWidth().testTag("upload-body"),
@@ -755,38 +860,34 @@ private fun FilesPage(share: ShareLink, onBack: () -> Unit) {
                 TextButton(
                     onClick = {
                         val name = uploadName.trim()
-                        if (name.isEmpty()) {
-                            uploadError = "先填文件名。"
+                        if (!validUploadName(name)) {
+                            uploadError = if (name.isEmpty()) "先填文件名。" else "文件名无效，请改名后再试。"
                             return@TextButton
                         }
-                        val bytes = uploadBody.toByteArray(Charsets.UTF_8)
-                        busy = true
-                        banner = "正在上传"
-                        bannerDanger = false
-                        uploadError = ""
+                        val source = selected?.copy(name = name) ?: UploadSource.text(name, uploadBody)
                         showUpload = false
-                        scope.launch {
-                            val result = withContext(Dispatchers.IO) {
-                                runCatching { client.upload(share, relativeDir, name, bytes) }
-                            }
-                            busy = false
-                            result.onSuccess {
-                                banner = "已上传 $name，${bytes.size} 字节"
-                                bannerDanger = false
-                                reload()
-                            }.onFailure {
-                                banner = "${it.javaClass.simpleName}: ${it.message ?: "上传失败"}"
-                                bannerDanger = true
-                            }
-                        }
+                        selected = null
+                        send(source)
                     },
                     enabled = !busy,
                     modifier = Modifier.testTag("upload-file"),
                 ) { Text("上传") }
             },
             dismissButton = {
-                TextButton(onClick = { showUpload = false }) { Text("取消") }
+                TextButton(onClick = { showUpload = false; selected = null }) { Text("取消") }
             },
+        )
+    }
+    pending?.let { source ->
+        val cancel = { pending = null; banner = "已取消上传" }
+        AlertDialog(
+            onDismissRequest = cancel,
+            title = { Text("覆盖同名文件？") },
+            text = { Text("${share.title}/$relativeDir 已有「${source.name}」，覆盖后无法撤销。") },
+            confirmButton = {
+                TextButton(onClick = { pending = null; send(source, overwrite = true) }) { Text("覆盖") }
+            },
+            dismissButton = { TextButton(onClick = cancel) { Text("取消") } },
         )
     }
 }

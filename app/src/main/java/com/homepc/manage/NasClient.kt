@@ -2,7 +2,7 @@ package com.homepc.manage
 
 import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.JSch
-import java.io.ByteArrayInputStream
+import com.jcraft.jsch.SftpException
 import java.io.File
 import java.util.Vector
 
@@ -37,12 +37,12 @@ class NasClient(root: File) {
         }
     }
 
-    fun upload(share: ShareLink, relativeDir: String, name: String, bytes: ByteArray) {
-        if (name.isBlank() || name.contains('/') || name.contains('\\')) error("文件名不能带路径。")
-        withSftp(share) { channel ->
-            channel.cd(absoluteDir(share, relativeDir))
-            channel.put(ByteArrayInputStream(bytes), name, ChannelSftp.OVERWRITE)
-        }
+    internal fun upload(
+        share: ShareLink, relativeDir: String, source: UploadSource,
+        overwrite: Boolean, checkActive: () -> Unit,
+    ): UploadResult = withSftp(share) { channel ->
+        channel.cd(absoluteDir(share, relativeDir))
+        SftpDirectory(channel).upload(source, overwrite, checkActive)
     }
 
     private fun absoluteDir(share: ShareLink, relativeDir: String): String {
@@ -77,4 +77,38 @@ class NasClient(root: File) {
             session.disconnect()
         }
     }
+}
+
+private class SftpDirectory(private val channel: ChannelSftp) : UploadDirectory {
+    override fun exists(name: String): Boolean = try {
+        val attrs = channel.lstat(name)
+        check(attrs.isReg) { "同名目标不是普通文件，请改名。" }
+        true
+    } catch (e: SftpException) {
+        if (e.id != ChannelSftp.SSH_FX_NO_SUCH_FILE) throw e
+        false
+    }
+
+    override fun createTemp(name: String) = channel.put(name)
+
+    override fun publish(temp: String, name: String, overwrite: Boolean) {
+        // JSch switches rename to POSIX replace when advertised. A hard link
+        // publishes a new name exclusively even if another client races us.
+        val posix = channel.getExtension("posix-rename@openssh.com") == "1"
+        when {
+            overwrite -> {
+                check(posix) { "服务器不支持安全覆盖，请改名上传。" }
+                channel.rename(temp, name)
+            }
+            !posix -> channel.rename(temp, name) // SFTP v3 fails if target exists
+            else -> {
+                check(channel.getExtension("hardlink@openssh.com") == "1") {
+                    "服务器不支持安全新建文件。"
+                }
+                channel.hardlink(channel.pwd().trimEnd('/') + "/" + temp, name)
+            }
+        }
+    }
+
+    override fun removeTemp(name: String) = channel.rm(name)
 }
